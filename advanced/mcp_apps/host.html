@@ -1,0 +1,75 @@
+﻿<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Case Review · MCP Apps</title>
+<style>
+:root{color-scheme:light;--ink:#17241e;--sub:#4c6054;--line:#cbd6cc;--green:#164e3a;--paper:#f1f4ee}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+header{background:var(--green);color:#fff}header div,main{max-width:1180px;margin:auto;padding:16px 24px}
+header strong{font-size:1.15rem}h1{font-size:clamp(2rem,5vw,3.4rem);line-height:1.08;margin:24px 0 16px}
+label{display:block;font-weight:650}select{width:min(270px,100%);min-height:44px;border:1px solid #778a7a;border-radius:6px;background:#fff;padding:0 12px;font:inherit;color:inherit}
+#status{color:var(--sub);min-height:1.5em;margin:8px 0 12px}iframe{width:100%;height:650px;border:1px solid var(--line);border-radius:12px;background:#fff}
+:focus-visible{outline:3px solid #ad5900;outline-offset:3px}
+</style>
+<header><div><strong>Day 24</strong> / MCP Apps</div></header>
+<main>
+<h1>Case review</h1>
+<label for="cases">Completed case</label>
+<select id="cases" disabled></select>
+<p id="status" role="status">Connecting to case review server…</p>
+<iframe title="MCP case review panel" src="/app" sandbox="allow-scripts allow-forms"></iframe>
+</main>
+<script>
+const frame = document.querySelector("iframe");
+const select = document.querySelector("select");
+const status = document.querySelector("#status");
+let loaded = false;
+let selectedRequest = 0;
+const send = (message) => frame.contentWindow.postMessage({jsonrpc: "2.0", ...message}, "*");
+async function call(name, args = {}) {
+  const response = await fetch("/tools/" + name, {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(args),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+async function review() {
+  if (!loaded || !select.value) return;
+  const id = ++selectedRequest;
+  const args = {case_id: select.value};
+  status.textContent = "Loading " + select.value + "…";
+  send({method: "ui/notifications/tool-input", params: {arguments: args}});
+  try {
+    const result = await call("review_case", args);
+    if (id !== selectedRequest) return;
+    send({method: "ui/notifications/tool-result", params: result});
+    status.textContent = "Showing " + select.value;
+  } catch (error) { if (id === selectedRequest) status.textContent = error.message; }
+}
+window.addEventListener("message", async (event) => {
+  if (event.source !== frame.contentWindow || event.data?.jsonrpc !== "2.0") return;
+  const {method, id, params} = event.data;
+  if (method === "ui/initialize") {
+    send({id, result: {protocolVersion: "2026-01-26", hostInfo: {name:"Day 24 demo", version:"1.0"}, hostCapabilities:{serverTools:{}}}});
+  }
+  if (method === "ui/notifications/initialized") { loaded = true; review(); }
+  if (method === "ui/notifications/size-changed") {
+    const height = Number(params.height);
+    if (Number.isFinite(height)) frame.style.height = Math.max(360, Math.min(850, height)) + "px";
+  }
+  if (method === "tools/call" && params?.name === "flag_case") {
+    try { send({id, result: await call(params.name, params.arguments)}); }
+    catch (error) { send({id, error: {code:-32000, message:error.message}}); }
+  }
+});
+select.addEventListener("change", review);
+call("list_cases").then(({structuredContent}) => {
+  for (const id of structuredContent.cases) select.add(new Option(id, id));
+  select.disabled = !select.length;
+  status.textContent = select.length ? "Select a case" : "Run the workflow to generate case outputs.";
+  review();
+}).catch((error) => { status.textContent = error.message; });
+</script>
+</html>

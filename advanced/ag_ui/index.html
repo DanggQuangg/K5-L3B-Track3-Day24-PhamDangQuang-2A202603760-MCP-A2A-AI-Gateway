@@ -1,0 +1,180 @@
+﻿<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live investigation · AG-UI</title>
+<style>
+:root{color-scheme:light;--ink:#17241e;--muted:#4c6054;--line:#cbd6cc;--green:#164e3a;--paper:#f1f4ee;--warn:#843d10}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 system-ui,sans-serif}header{background:var(--green);color:#fff}
+header div,main{max-width:1220px;margin:auto;padding:16px 24px}header strong{font-size:1.15rem}h1{font-size:clamp(2rem,5vw,3.35rem);line-height:1.09;margin:24px 0 16px}h2{font-size:1.27rem;margin:0 0 12px}h3{font-size:1rem;margin:0 0 5px}
+label{display:grid;gap:4px;font-weight:650}form{display:flex;flex-wrap:wrap;align-items:end;gap:8px}
+input,button{min-height:44px;max-width:100%;padding:8px 12px;border-radius:6px;border:1px solid #778a7a;font:inherit;color:inherit;background:#fff}button{background:var(--green);color:#fff;border-color:var(--green);cursor:pointer;font-weight:650}
+button:disabled{opacity:.64;cursor:default}:focus-visible{outline:3px solid #ad5900;outline-offset:2px}
+#status{color:var(--muted);min-height:1.5em;margin:8px 0 12px}.grid{display:grid;grid-template-columns:1.35fr 1fr;gap:14px}section{background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0 0 12px}
+.stats div,#summary,.message{padding:10px;background:var(--paper);border-radius:6px;overflow-wrap:anywhere}.stats span{display:block;font-size:.82rem;color:var(--muted)}.stats strong{font-size:1.2rem}
+#timeline,#chat{padding:0;list-style:none;line-height:1.36;margin:12px 0;max-height:440px;min-height:200px;overflow:auto;overflow-wrap:anywhere}
+#timeline li{padding:8px 4px;border-bottom:1px solid var(--line)}small{display:block;color:var(--muted)}#timeline .retry{color:var(--warn);font-weight:650}
+#chat li+li{margin-top:6px}#chat .you{margin-left:18px;background:#e9f0ff}#chatForm label{flex:1}
+@media(max-width:780px){.grid{grid-template-columns:1fr}header div,main{padding:12px}#chat{min-height:120px}}
+</style>
+<header><div><strong>Day 24</strong> / AG-UI</div></header>
+<main>
+<h1>Live investigation</h1>
+<form id="investigate">
+<label>Case ID<input id="caseId" required pattern="[A-Z0-9][A-Z0-9_\-]{2,63}" value="L3A_MOCK_021" spellcheck="false"></label>
+<button type="submit">Investigate</button>
+</form>
+<p id="status" role="status">Ready to investigate.</p>
+<div class="grid">
+<section>
+<h2>Investigation timeline</h2>
+<div class="stats">
+ <div><span>Trace events</span><strong id="eventCount">0</strong></div>
+ <div><span>MCP calls</span><strong id="toolCount">0</strong></div>
+ <div><span>Retries</span><strong id="retryCount">0</strong></div>
+</div>
+<ol id="timeline" aria-label="Investigation events"></ol>
+</section>
+<section>
+<h2>Case chat</h2>
+<div id="summary" hidden><h3>Case outcome</h3><span id="outcome"></span></div>
+<ol id="chat" aria-label="Case messages" aria-live="polite"></ol>
+<form id="chatForm"><label>Question<input id="question" required maxlength="500" placeholder="How much is the refund?"></label><button id="ask" disabled>Send</button></form>
+</section>
+</div>
+</main>
+<script>
+const byId = (id) => document.getElementById(id);
+const money = new Intl.NumberFormat("en", {style:"currency", currency:"BRL"});
+const tools = new Map();
+const messages = new Map();
+let threadId = crypto.randomUUID();
+let state = {};
+let retries = 0;
+let running = false;
+function row(container, text, detail = "", cls = "") {
+  const item = document.createElement("li");
+  item.className = cls;
+  item.textContent = text;
+  if (detail) {
+    const note = document.createElement("small");
+    note.textContent = detail;
+    item.append(note);
+  }
+  byId(container).append(item);
+  return item;
+}
+function patch(operation) {
+  const path = operation.path.slice(1).split("/").map((part) => part.replaceAll("~1","/").replaceAll("~0","~"));
+  const key = path.pop();
+  if (operation.op === "add" && path.join("/") === "timeline" && key === "-") {
+    state.timeline.push(operation.value);
+    const event = operation.value;
+    row("timeline", event.event_type.replaceAll("_"," ") + " · " + event.actor,
+      [event.tool_name, event.decision_code].filter(Boolean).join(" · "));
+    byId("eventCount").textContent = state.timeline.length;
+  } else if (operation.op === "replace" && path.length === 0 && ["output","status"].includes(key)) {
+    state[key] = operation.value;
+    if (state.output) {
+      byId("summary").hidden = false;
+      byId("outcome").textContent = state.output.assessment.primary_issue.replaceAll("_"," ")
+        + " · " + money.format(state.output.financial_resolution.recommended_refund_brl);
+    }
+  } else {
+    throw new Error("Unsupported investigation state update.");
+  }
+}
+function consume(event) {
+  switch (event.type) {
+    case "STATE_SNAPSHOT": state = event.snapshot; break;
+    case "STATE_DELTA": event.delta.forEach(patch); break;
+    case "TOOL_CALL_START":
+      tools.set(event.toolCallId, {name:event.toolCallName, status:row("timeline","MCP · " + event.toolCallName, "Running")});
+      byId("toolCount").textContent = tools.size;
+      break;
+    case "TOOL_CALL_RESULT": {
+      const tool = tools.get(event.toolCallId);
+      const count = event.metadata?.retries || 0;
+      retries += count;
+      byId("retryCount").textContent = retries;
+      const result = JSON.parse(event.content);
+      const note = tool.status.querySelector("small");
+      note.className = count ? "retry" : "";
+      note.textContent = (result.evidence_ref ? "Received evidence" : "Source unavailable")
+        + (count ? " · " + count + (count === 1 ? " retry" : " retries") : "");
+      break;
+    }
+    case "TEXT_MESSAGE_START":
+      messages.set(event.messageId, row("chat","", "", "message"));
+      break;
+    case "TEXT_MESSAGE_CONTENT": messages.get(event.messageId).textContent += event.delta; break;
+    case "RUN_ERROR": throw new Error(event.message);
+    case "RUN_FINISHED": return true;
+  }
+  return false;
+}
+async function run(stateInput, messagesInput) {
+  const response = await fetch("/run", {
+    method:"POST",headers:{"Content-Type":"application/json",Accept:"text/event-stream"},
+    body:JSON.stringify({threadId,runId:crypto.randomUUID(),state:stateInput,messages:messagesInput}),
+  });
+  if (!response.ok || !response.body) throw new Error("The investigation endpoint is unavailable.");
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "", finished = false;
+  try {
+    while (true) {
+      const {done,value} = await reader.read();
+      if (done) break;
+      buffer += value;
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop();
+      for (const frame of frames) {
+        const data = frame.split(/\r?\n/).filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart()).join("\n");
+        if (data) finished = consume(JSON.parse(data)) || finished;
+      }
+    }
+    if (!finished) throw new Error("The stream ended before the investigation completed.");
+  } finally { await reader.cancel(); }
+}
+async function perform(stateInput, messagesInput, progress, done) {
+  running = true;
+  const investigateButton = byId("investigate").querySelector("button");
+  investigateButton.disabled = true;
+  byId("ask").disabled = true;
+  byId("status").textContent = progress;
+  try {
+    await run(stateInput, messagesInput);
+    byId("status").textContent = done;
+  } catch (error) { byId("status").textContent = error.message; }
+  finally {
+    running = false;
+    investigateButton.disabled = false;
+    byId("ask").disabled = !state.output;
+  }
+}
+byId("investigate").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (running) return;
+  threadId = crypto.randomUUID();
+  state = {};
+  tools.clear();
+  messages.clear();
+  retries = 0;
+  byId("summary").hidden = true;
+  byId("timeline").replaceChildren();
+  byId("chat").replaceChildren();
+  for (const name of ["toolCount","retryCount","eventCount"]) byId(name).textContent = "0";
+  perform({case_id:byId("caseId").value}, [], "Investigating…", "Investigation complete.");
+});
+byId("chatForm").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const content = byId("question").value.trim();
+  if (running || !state.output || !content) return;
+  row("chat",content,"","message you");
+  byId("question").value = "";
+  perform({},[{id:crypto.randomUUID(),role:"user",content}], "Reading case output…", "Answer ready.");
+});
+</script>
+</html>
